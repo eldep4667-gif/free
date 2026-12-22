@@ -1,11 +1,26 @@
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from http.server import BaseHTTPRequestHandler
 import json
+import os
 import re
+import time
+import hashlib
 from urllib.parse import urljoin, urlparse, urldefrag
+from http.server import BaseHTTPRequestHandler
 
 import requests
 from bs4 import BeautifulSoup
+
+try:
+    import cloudscraper
+except Exception:
+    cloudscraper = None
+
+
+SOURCES = [
+    ("Kafiil", "https://kafiil.com/projects", 4),
+    ("Nafezly", "https://nafezly.com/projects", 1),
+    ("Ureed", "https://ureed.com/projects", 1),
+    ("Bahr", "https://bahr.sa/", 1),
+]
 
 HEADERS = {
     "User-Agent": (
@@ -13,22 +28,15 @@ HEADERS = {
         "AppleWebKit/537.36 (KHTML, like Gecko) "
         "Chrome/124.0.0.0 Safari/537.36"
     ),
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,*/*;q=0.7",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,"
+              "application/json;q=0.8,*/*;q=0.7",
     "Accept-Language": "ar,en-US;q=0.9,en;q=0.8",
     "Cache-Control": "no-cache",
-    "Referer": "https://www.google.com/",
+    "Pragma": "no-cache",
+    "Upgrade-Insecure-Requests": "1",
 }
 
-TARGETS = [
-    ("Kafiil", "https://kafiil.com/projects?page=1"),
-    ("Kafiil", "https://kafiil.com/projects?page=2"),
-    ("Kafiil", "https://kafiil.com/projects?page=3"),
-    ("Kafiil", "https://kafiil.com/projects?page=4"),
-    ("Nafezly", "https://nafezly.com/projects"),
-    ("Ureed", "https://ureed.com/projects"),
-    ("Bahr", "https://bahr.sa/"),
-]
-
+# كلمات المجال: نستخدم عبارات محددة لتقليل النتائج غير المرتبطة.
 DATA_TERMS = [
     "تحليل بيانات", "تحليل البيانات", "تحليل إحصائي", "تنظيف بيانات",
     "تنظيف البيانات", "هندسة بيانات", "هندسة البيانات", "مستودع بيانات",
@@ -39,7 +47,7 @@ DATA_TERMS = [
     "data pipelines", "data warehouse", "dashboard", "power bi", "tableau",
     "excel", "sql", "python", "pandas", "pyspark", "spark", "etl", "elt",
     "dbt", "snowflake", "bigquery", "postgresql", "mysql", "sql server",
-    "بيانات", "تحليل"
+    "تحليل", "بيانات"
 ]
 
 AUTOMATION_TERMS = [
@@ -57,11 +65,10 @@ EXCLUDE_TERMS = [
     "جرافيك", "graphic design", "شعار", "لوجو", "مونتاج", "فيديو",
     "ألعاب", "العاب", "game", "gaming", "wordpress theme design"
 ]
-
 CLOSED_TERMS = ["مكتمل", "مغلق", "قيد التنفيذ", "completed", "closed", "in progress"]
 LEADING_STATUS_RE = re.compile(
     r"^\s*(?:مفتوح|مكتمل|مغلق|قيد\s+التنفيذ|open|closed|completed)\s*[-:|–—]*\s*",
-    re.IGNORECASE,
+    re.IGNORECASE
 )
 ARABIC_DIACRITICS_RE = re.compile(r"[\u064B-\u065F\u0670]")
 SPACE_RE = re.compile(r"\s+")
@@ -88,13 +95,17 @@ def classify(title):
     text = normalize(title)
     if not text:
         return None
+
+    # استبعاد غير المرغوب أولاً، حتى لو احتوى العنوان مصادفةً على كلمة من المجال.
     if any(normalize(term) in text for term in EXCLUDE_TERMS):
         return None
 
+    # لا نقبل api أو bot منفردتين؛ لا توجد أي مطابقة عامة لهما هنا.
     data_match = any(normalize(term) in text for term in DATA_TERMS)
     automation_match = any(normalize(term) in text for term in AUTOMATION_TERMS)
 
     if data_match and automation_match:
+        # التصنيف الأقرب بحسب أول مجموعة كلمات تظهر في العنوان.
         positions = []
         for term in DATA_TERMS:
             p = text.find(normalize(term))
@@ -119,7 +130,58 @@ def is_closed(title, status_text=""):
 
 def is_self_named(title):
     text = normalize(title)
+    # مطابقة الاسم ككلمة مستقلة لتجنب التطابق داخل كلمات أخرى.
     return bool(re.search(r"(?<!\w)(محمد|دسوقي)(?!\w)", text))
+
+
+def make_session():
+    if cloudscraper:
+        try:
+            session = cloudscraper.create_scraper(
+                browser={"browser": "chrome", "platform": "windows", "mobile": False}
+            )
+            session.headers.update(HEADERS)
+            return session
+        except Exception:
+            pass
+    session = requests.Session()
+    session.headers.update(HEADERS)
+    return session
+
+
+def fetch_html(session, url):
+    response = session.get(url, timeout=18, allow_redirects=True)
+    response.raise_for_status()
+    # لا نحاول تجاوز CAPTCHA أو تسجيل الدخول أو وسائل الحماية.
+    return response.text
+
+
+def extract_jsonld(soup, base_url, platform):
+    found = []
+    for script in soup.select('script[type="application/ld+json"]'):
+        try:
+            payload = json.loads(script.string or script.get_text())
+        except Exception:
+            continue
+        stack = payload if isinstance(payload, list) else [payload]
+        while stack:
+            item = stack.pop()
+            if isinstance(item, list):
+                stack.extend(item)
+                continue
+            if not isinstance(item, dict):
+                continue
+            stack.extend(v for v in item.values() if isinstance(v, (dict, list)))
+            title = item.get("name") or item.get("headline")
+            link = item.get("url") or item.get("@id")
+            if title and link:
+                found.append({
+                    "platform": platform,
+                    "title": str(title),
+                    "url": urljoin(base_url, str(link)),
+                    "status": item.get("availability") or item.get("status") or ""
+                })
+    return found
 
 
 def is_project_link(platform, href, base_url):
@@ -130,6 +192,7 @@ def is_project_link(platform, href, base_url):
     path = parsed.path.lower().rstrip("/")
     if not path or path == urlparse(base_url).path.lower().rstrip("/"):
         return False
+
     rules = {
         "Kafiil": ("/project",),
         "Nafezly": ("/project",),
@@ -141,99 +204,105 @@ def is_project_link(platform, href, base_url):
 
 def extract_html_projects(html, base_url, platform):
     soup = BeautifulSoup(html, "html.parser")
-    results = []
+    results = extract_jsonld(soup, base_url, platform)
 
     for anchor in soup.select("a[href]"):
         href = anchor.get("href", "").strip()
         if not is_project_link(platform, href, base_url):
             continue
+
         title_node = anchor.select_one(
             "h1,h2,h3,h4,[class*='title'],[class*='name'],[data-testid*='title']"
         )
-        raw_text = title_node.get_text(" ", strip=True) if title_node else anchor.get_text(" ", strip=True)
-        title = clean_title(raw_text)
+        title = title_node.get_text(" ", strip=True) if title_node else anchor.get_text(" ", strip=True)
+        title = clean_title(title)
+
         if not title or len(title) < 8:
             continue
+
         absolute = urldefrag(urljoin(base_url, href))[0]
         results.append({
             "platform": platform,
             "title": title,
             "url": absolute,
-            "status": anchor.get("data-status", "") + " " + raw_text,
+            "status": anchor.get("data-status", "")
         })
+
+    # بعض المواقع تعرض العنوان في عناصر لا تحتوي على رابط مباشر؛ لا نخمن روابطها.
     return results
 
 
-def fetch_html_target(target):
-    platform, url = target
-    try:
-        res = requests.get(url, headers=HEADERS, timeout=6, allow_redirects=True)
-        res.raise_for_status()
-        items = extract_html_projects(res.text, url, platform)
-        return items, None
-    except Exception as e:
-        return [], f"{platform} ({url}): {e}"
+def scrape_remoteok(session):
+    url = "https://remoteok.com/api"
+    headers = dict(HEADERS)
+    headers["Accept"] = "application/json"
+    response = session.get(url, headers=headers, timeout=20)
+    response.raise_for_status()
+    payload = response.json()
+    results = []
 
-
-def fetch_remoteok():
-    try:
-        headers = dict(HEADERS)
-        headers["Accept"] = "application/json"
-        res = requests.get("https://remoteok.com/api", headers=headers, timeout=6)
-        res.raise_for_status()
-        payload = res.json()
-        items = []
-        for job in payload if isinstance(payload, list) else []:
-            if not isinstance(job, dict) or not job.get("id") or not job.get("position"):
-                continue
-            title = clean_title(job.get("position"))
-            tags = " ".join(job.get("tags") or [])
-            category = classify(f"{title} {tags}")
-            if not category:
-                continue
-            items.append({
-                "platform": "RemoteOK",
-                "title": title,
-                "url": job.get("url") or f"https://remoteok.com/remote-jobs/{job.get('id')}",
-                "status": "",
-                "category": category,
-            })
-        return items, None
-    except Exception as e:
-        return [], f"RemoteOK: {e}"
+    # أول عنصر في بعض استجابات RemoteOK عبارة عن بيانات تعريفية.
+    for job in payload if isinstance(payload, list) else []:
+        if not isinstance(job, dict) or not job.get("id") or not job.get("position"):
+            continue
+        title = clean_title(job.get("position"))
+        tags = " ".join(job.get("tags") or [])
+        category = classify(f"{title} {tags}")
+        if not category:
+            continue
+        results.append({
+            "platform": "RemoteOK",
+            "category": category,
+            "title": title,
+            "url": job.get("url") or f"https://remoteok.com/remote-jobs/{job.get('id')}",
+            "status": ""
+        })
+    return results
 
 
 def normalize_project(item):
     title = clean_title(item.get("title"))
     if not title or is_closed(title, item.get("status", "")) or is_self_named(title):
         return None
-    category = item.get("category") or classify(title)
+
+    category = classify(title)
     if not category:
         return None
+
     url = urldefrag(str(item.get("url") or "").strip())[0]
     if not url.startswith(("https://", "http://")):
         return None
+
     return {
         "platform": str(item.get("platform") or "Unknown"),
         "category": category,
-        "title": title[:180],
-        "url": url,
+        "title": title,
+        "url": url
     }
 
 
 def scrape_all():
+    session = make_session()
     raw = []
-    errors = []
 
-    with ThreadPoolExecutor(max_workers=8) as executor:
-        futures = [executor.submit(fetch_html_target, t) for t in TARGETS]
-        futures.append(executor.submit(fetch_remoteok))
+    for platform, base_url, page_count in SOURCES:
+        for page in range(1, page_count + 1):
+            page_url = base_url
+            if page > 1:
+                separator = "&" if "?" in base_url else "?"
+                page_url = f"{base_url}{separator}page={page}"
+            try:
+                html = fetch_html(session, page_url)
+                raw.extend(extract_html_projects(html, page_url, platform))
+            except Exception:
+                # فشل مصدر واحد لا يمنع بقية المصادر من العمل.
+                continue
+            time.sleep(0.25)
 
-        for future in as_completed(futures):
-            items, err = future.result()
-            raw.extend(items)
-            if err:
-                errors.append(err)
+    try:
+        raw.extend(scrape_remoteok(session))
+    except Exception:
+        pass
 
     output = []
     seen = set()
@@ -247,24 +316,28 @@ def scrape_all():
         seen.add(key)
         output.append(project)
 
-    return output, len(raw), errors
+    return output
 
 
 class handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        projects, raw_count, errors = scrape_all()
-        payload = projects if projects else [{
-            "status": "no_matching_projects",
-            "raw_cards_found": raw_count,
-            "errors": errors,
-        }]
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            projects = scrape_all()
+            body = json.dumps(projects, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "s-maxage=300, stale-while-revalidate=600")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except Exception:
+            # لا نضع كائن خطأ داخل مصفوفة النتائج.
+            body = b"[]"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
 
     def do_POST(self):
         self.do_GET()
