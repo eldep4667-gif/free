@@ -1,9 +1,14 @@
 {
   "version": 2,
-  "builds": [
-    { "src": "api/scrape.py", "use": "@vercel/python" }
-  ],
+  "functions": {
+    "api/scrape.py": {
+      "maxDuration": 60
+    }
+  },
   "routes": [
-    { "src": "/scrape", "dest": "api/scrape.py" }
+    {
+      "src": "/api/scrape",
+      "dest": "/api/scrape.py"
+    }
   ]
 }
