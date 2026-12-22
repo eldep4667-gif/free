@@ -400,3 +400,5 @@ class handler(BaseHTTPRequestHandler):
         self.send_header("Content-type", "application/json; charset=utf-8")
         self.end_headers()
         self.wfile.write(json.dumps(response_data, ensure_ascii=False).encode("utf-8"))
+
+        res = requests.get(url, headers=HEADERS, timeout=7)
