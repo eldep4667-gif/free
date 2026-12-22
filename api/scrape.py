@@ -402,3 +402,14 @@ class handler(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(response_data, ensure_ascii=False).encode("utf-8"))
 
         res = requests.get(url, headers=HEADERS, timeout=7)
+
+        errors = []
+        # جوه دالة fetch(target) بدل except Exception: pass
+        # خليها:
+        # except Exception as e:
+        #     errors.append(f"{platform}: {str(e)}")
+
+        response_data = all_projects if all_projects else [{
+            "status": "no_matching_projects",
+            "errors": errors
+        }]
